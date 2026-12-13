@@ -421,6 +421,52 @@ func TestWebSocketHandleInformerUpdates(t *testing.T) {
 				}
 			},
 		},
+		"sends updates while informer events keep arriving": {
+			run: func(t *testing.T) {
+				gvk := schema.GroupVersionKind{Group: "group", Version: "v1", Kind: "Kind"}
+
+				informer := newMockInformer()
+				client := newMockClient(map[schema.GroupVersionKind]*mockInformer{gvk: informer})
+
+				var fetchCalls atomic.Int64
+				dataFetcher := func(_ context.Context) (any, error) {
+					return map[string]int64{"call": fetchCalls.Add(1)}, nil
+				}
+
+				h := New(client, nil, nil)
+				conn, closeServer := newTestWebSocketConnection(t, h, dataFetcher, gvk)
+				defer closeServer()
+				defer conn.Close()
+
+				readMessage(t, conn)
+
+				waitUntil(t, 2*time.Second, 10*time.Millisecond, func() bool {
+					return informer.AddEventHandlerCallCount() == 1
+				}, "expected handler registration before firing informer events")
+
+				// Fire events faster than debounceDelay for as long as the test reads.
+				stop := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					ticker := time.NewTicker(debounceDelay / 10)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-stop:
+							return
+						case <-ticker.C:
+							informer.triggerAdd(struct{}{})
+						}
+					}
+				})
+				defer wg.Wait()
+				defer close(stop)
+
+				// Two updates show that the next one is scheduled after the previous one was sent.
+				readMessage(t, conn)
+				readMessage(t, conn)
+			},
+		},
 		"sends websocket heartbeat ping": {
 			run: func(t *testing.T) {
 				gvk := schema.GroupVersionKind{

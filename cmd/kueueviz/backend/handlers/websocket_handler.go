@@ -21,9 +21,9 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 	"time"
 
-	"github.com/bep/debounce"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -38,7 +38,8 @@ const (
 	// to a slow or unresponsive client.
 	writeDeadlineExtension = 5 * time.Second
 
-	// debounceDelay is the duration to wait before triggering an update to the WebSocket client.
+	// debounceDelay is the duration to wait, after the first informer event not yet covered
+	// by an update, before triggering an update to the WebSocket client.
 	// This prevents overwhelming the client and server during rapid informer events (e.g. pod churn).
 	debounceDelay = 200 * time.Millisecond
 )
@@ -192,13 +193,20 @@ func (h *Handlers) sendData(ctx context.Context, conn *websocket.Conn, dataFetch
 // handleInformerUpdates uses Kubernetes informers to stream real-time changes
 // Supports watching multiple resource types by registering handlers for all provided GVKs
 func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Conn, token string, dataFetcher func(ctx context.Context) (any, error), gvks ...schema.GroupVersionKind) {
-	// Channel to signal when debounced update should be sent
+	// Channel to signal when a coalesced update should be sent
 	updateChan := make(chan struct{}, 1)
 
-	// Debounce rapid informer events (e.g. pod churn) into a single update
-	debounced := debounce.New(debounceDelay)
+	// Coalesce rapid informer events (e.g. pod churn) into a single update.
+	// Events that arrive while an update is scheduled must not postpone it, otherwise
+	// a continuous stream of events would keep the client from ever being updated.
+	var updateScheduled atomic.Bool
 	triggerUpdate := func() {
-		debounced(func() {
+		if !updateScheduled.CompareAndSwap(false, true) {
+			return
+		}
+		time.AfterFunc(debounceDelay, func() {
+			// Reset before signaling, so that a later event schedules another update.
+			updateScheduled.Store(false)
 			select {
 			case updateChan <- struct{}{}:
 			default:
